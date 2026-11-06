@@ -1,5 +1,8 @@
 # limit-lens
 
+[![reach](https://raw.githubusercontent.com/karanb192/awesome-claude-code-mods/main/badges/cristi71000--limit-lens--limit-lens-reach.svg)](https://mods.aidojo.si/mods/cristi71000--limit-lens--limit-lens/)
+[![validates](https://raw.githubusercontent.com/karanb192/awesome-claude-code-mods/main/badges/cristi71000--limit-lens--limit-lens-validates.svg)](https://mods.aidojo.si/mods/cristi71000--limit-lens--limit-lens/)
+
 A Claude Code mod that puts a small panel above the prompt box showing how much of your usage limits **this session** is using, and what the same work would have cost on each Claude model.
 
 ```
