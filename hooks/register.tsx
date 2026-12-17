@@ -38,6 +38,10 @@ const RETRY_MS = 30 * 60_000
 const CHECK_MS = 5 * 60_000
 /** How often the band re-reads the session's figures and redraws, so countdowns keep moving while idle. */
 const POLL_MS = 10_000
+/** How much of a log one `sh` command reads, where Claude Code cannot read a range itself: its base64 fits the 4 MiB a command may print. */
+const PIECE_BYTES = 3_000_000
+/** The block size of that command's `dd`. */
+const BLOCK_BYTES = 4096
 /** The `$.store` key the last good prices are kept under, across sessions. */
 const PRICES_KEY = 'prices'
 
@@ -242,15 +246,52 @@ export const register: Register = (on, options) => {
 
     // Every session's log on this machine, read a piece at a time, to tell this session's share of each window.
     const configDir = (await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${(await $.env.get('HOME')) ?? ''}/.claude`
+    // An older Claude Code ignores the range and answers the whole file: there, `sh` reads the range.
+    const canReadRanges = await $.fs
+      .read(`${$.plugin.root}/.claude-plugin/plugin.json`, { as: 'bytes', offset: 0, length: 1 })
+      .then(({ base64 }) => Uint8Array.fromBase64(base64).length === 1)
+      .catch(() => false)
     const scanner = makeScanner(
       {
         list: path => $.fs.list(path),
         exists: path => $.fs.exists(path),
-        // `tail -c +N` prints a log from byte N on, so each pass reads only what was added since the last.
-        readFrom: async (path, offset) => {
-          const { exitCode, stdout } = await $.process.run(['tail', '-c', `+${offset + 1}`, path], { timeoutMs: 10_000 })
+        readBytes: async (path, offset, length) => {
+          if (canReadRanges) {
+            return Uint8Array.fromBase64((await $.fs.read(path, { as: 'bytes', offset, length })).base64)
+          }
 
-          return exitCode === 0 ? stdout : null
+          // `exec <` fails on an unreadable log, which the pipe's own status would hide. `dd` reads whole
+          // blocks, many times cheaper than `tail -c`, and base64 keeps the bytes exact.
+          const bytes = new Uint8Array(length)
+          let filled = 0
+          while (filled < length) {
+            const from = offset + filled
+            const lead = from % BLOCK_BYTES
+            const wanted = Math.min(PIECE_BYTES, length - filled)
+            const { exitCode, stdout } = await $.process.run(
+              [
+                'sh',
+                '-c',
+                'exec < "$1" || exit 1; dd bs=4096 skip="$2" count="$3" 2>/dev/null | base64',
+                'sh',
+                path,
+                `${(from - lead) / BLOCK_BYTES}`,
+                `${Math.ceil((lead + wanted) / BLOCK_BYTES)}`,
+              ],
+              { timeoutMs: 10_000 },
+            )
+            const piece = exitCode === 0 ? Uint8Array.fromBase64(stdout).subarray(lead, lead + wanted) : null
+            if (piece === null) {
+              return null
+            }
+            if (piece.length === 0) {
+              break
+            }
+            bytes.set(piece, filled)
+            filled += piece.length
+          }
+
+          return bytes.subarray(0, filled)
         },
       },
       `${configDir}/projects`,

@@ -369,7 +369,7 @@ test('every 10 seconds the band re-reads the figures and its countdown moves, wi
  * session's ("other"), and an older copy of one of this session's responses ("old"), as a
  * conversation moved to a new session leaves behind.
  */
-const fakeMachine = (on: On, logs: Record<string, string>) => {
+const fakeMachine = (on: On, logs: Record<string, string>, canReadRanges = true) => {
   mock.env(on, { HOME: '/home/u' })
   on('session.id', async () => ({ value: 'me' }))
   const root = '/home/u/.claude/projects'
@@ -390,18 +390,27 @@ const fakeMachine = (on: On, logs: Record<string, string>) => {
     return { value: [file('agent-1.jsonl', logs['me/subagents/agent-1.jsonl'] ?? '')] }
   })
   on('fs.exists', async (_$, e) => ({ value: e.path === `${root}/p/me/subagents` }))
-  on('process.run', async (_$, e) => {
-    const from = Number(String(e.argv[2]).slice(1)) - 1
-    const path = String(e.argv[3]).replace(`${root}/p/`, '')
+  const bytesOf = (path: string) => new TextEncoder().encode(logs[path.replace(`${root}/p/`, '')] ?? '{"plugin":"json"}')
+  on('fs.read', async (_$, e) => {
+    const bytes = bytesOf(e.path)
+    const { offset = 0, length = bytes.length } = canReadRanges ? (e as { offset?: number; length?: number }) : {}
 
-    return { value: { exitCode: 0, stdout: (logs[path] ?? '').slice(from), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return { value: { base64: bytes.slice(offset, offset + length).toBase64() } } as never
+  })
+  on('process.run', async (_$, e) => {
+    // `sh -c <script> sh <path> <first block> <blocks>`, where Claude Code cannot read a range itself.
+    const [path, skip, count] = e.argv.slice(4).map(String)
+    const stdout = bytesOf(path!).slice(Number(skip) * 4096, (Number(skip) + Number(count)) * 4096).toBase64()
+
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
 }
 
 const logLine = (id: string, msAgo: number) =>
   `${JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - msAgo).toISOString(), message: { id, model: 'claude-opus-5-5', usage: { input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } })}\n`
 
-test("this session's share is its part of all local work in the window, so sessions add up to the account", EXPANDED, async ($, on) => {
+for (const canReadRanges of [true, false]) {
+test(`this session's share is its part of all local work in the window, so sessions add up to the account (${canReadRanges ? 'ranged reads' : 'older Claude Code'})`, EXPANDED, async ($, on) => {
   nothingBeneath(on)
   const clock = mock.clock(on, { now: NOW })
   mock.store(on)
@@ -416,7 +425,7 @@ test("this session's share is its part of all local work in the window, so sessi
     'other.jsonl': logLine('o0', 120 * minute) + logLine('o1', 40 * minute) + logLine('o2', 20 * minute) + logLine('o3', 1 * minute),
     // A copy of this session's own response, left in an older log: counted once, as this session's.
     'old.jsonl': logLine('m1', 50 * minute),
-  })
+  }, canReadRanges)
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('session.usage', async () => ({
     value: {
@@ -447,6 +456,7 @@ test("this session's share is its part of all local work in the window, so sessi
   expect(await textOf(ui, 'session-seven_day')).toBe('17.1%')
   await ui.unmount()
 })
+}
 
 const subscriptionReadings = (fiveHour: number) => [
   { kind: 'five_hour', percentUsed: fiveHour, resetsAt: '2026-10-16T14:10:00Z' },
@@ -461,9 +471,10 @@ type Tree = { type?: string; text?: string; children?: Tree[]; props?: { key?: s
 
 /** The band's top-level parts, in order: limit-lens's panel, then what the others drew. */
 const parts = async (ui: { findAll: (query: never) => Promise<unknown[]> }) => {
-  const [root] = (await ui.findAll({} as never)) as Tree[]
+  const boxes = (await ui.findAll({} as never)) as Tree[]
+  const keys = boxes.map(box => (box.children ?? []).map(child => child.props?.key))
 
-  return (root?.children ?? []).map(child => child.props?.key)
+  return keys.find(list => list.includes('limit-lens'))
 }
 
 test("the band keeps what other plugins draw there, collapsed and expanded, on every surface", async ($, on) => {

@@ -3,11 +3,14 @@ import type { FsEntry } from 'claude-code'
 import type { Price, RequestUsage } from '../types'
 import { priceRequest } from './pricing'
 
-/** How much of a log one read takes; the rest is read on the next pass. */
+/** How much of a log one read takes; the reads go on from there until the log ends. */
 const CHUNK_BYTES = 4_000_000
+/** How much all the reads of one pass take together, so a first scan of gigabytes is spread over many passes. */
+const PASS_BYTES = 200_000_000
+const NEWLINE = 10
 
 /**
- * Where a log has been read to. `isSkipping` while the reader is inside a row longer than one read:
+ * Where a log has been read to, in bytes, and how long it was when last read to its end. `isSkipping` while the reader is inside a row longer than one read:
  * such rows hold pasted or tool content, never a response's usage, so they are passed over whole.
  */
 type Log = { offset: number; size: number; isSkipping: boolean }
@@ -16,13 +19,13 @@ type Log = { offset: number; size: number; isSkipping: boolean }
 type Response = { request: RequestUsage; owner: string }
 
 /**
- * How the scanner reaches the logs: list a folder, check one exists, and read a
- * log from a byte offset on (the rest of the file, or null when it cannot be read).
+ * How the scanner reaches the logs: list a folder, check one exists, and read at most
+ * `length` bytes of a log from byte `offset` on (null when it cannot be read).
  */
 export type LogAccess = {
   list: (path: string) => Promise<FsEntry[]>
   exists: (path: string) => Promise<boolean>
-  readFrom: (path: string, offset: number) => Promise<string | null>
+  readBytes: (path: string, offset: number, length: number) => Promise<Uint8Array | null>
 }
 
 /** What a session's log says about it: its title as last set, and the folder it runs in. */
@@ -111,102 +114,96 @@ export const parseLogLine = (line: string): { id: string; request: RequestUsage 
  * many logs hold it (a conversation that moved to a new session leaves copies
  * behind), and belongs to this session (`ownId`) whenever one of its copies does.
  */
-export const makeScanner = (access: LogAccess, projectsDir: string, ownId: string) => {
+export const makeScanner = (access: LogAccess, projectsDir: string, ownId: string, passBytes = PASS_BYTES) => {
   const logs = new Map<string, Log>()
   const responses = new Map<string, Response>()
   const infos = new Map<string, SessionInfo>()
-  const encoder = new TextEncoder()
+  const decoder = new TextDecoder()
+  /** What is left of this pass's `passBytes`. */
+  let budget = 0
 
-  /** The text from `offset` on, up to a chunk; null when the file cannot be read. */
-  const readFrom = async (path: string, offset: number): Promise<string | null> => {
+  /** Up to a chunk of bytes from `offset` on; null when the file cannot be read. */
+  const readBytes = async (path: string, offset: number, length: number): Promise<Uint8Array | null> => {
     try {
-      const text = await access.readFrom(path, offset)
-
-      return text === null ? null : text.slice(0, CHUNK_BYTES)
+      return await access.readBytes(path, offset, length)
     } catch {
       return null
     }
   }
 
-  /** Reads what the log added since the last pass; false when it could not be read. */
+  /** Keeps what one whole row says: the response it records, and its session's title and folder. */
+  const takeLine = (line: string, path: string, owner: string) => {
+    // A subagent's log speaks for its session only through its responses; a folder is read once.
+    const wantsMeta = !path.includes('/subagents/') && (line.includes('"custom-title"') || !infos.get(owner)?.cwd)
+    const meta = wantsMeta ? parseLogMeta(line) : null
+    if (meta) {
+      const held = infos.get(owner) ?? {}
+      infos.set(owner, { title: meta.title ?? held.title, cwd: held.cwd ?? meta.cwd })
+    }
+
+    const parsed = parseLogLine(line)
+    const held = parsed && responses.get(parsed.id)
+    if (parsed && (!held || (owner === ownId && held.owner !== ownId))) {
+      responses.set(parsed.id, { request: parsed.request, owner })
+    }
+  }
+
+  /** Reads what the log added since the last pass; false when it could not be read to its end in this one. */
   const readLog = async (path: string, size: number, owner: string): Promise<boolean> => {
     const log = logs.get(path) ?? { offset: 0, size: 0, isSkipping: false }
     logs.set(path, log)
 
+    if (size === log.size) {
+      return true
+    }
     if (size < log.offset) {
       // Rewritten from the start: read it afresh.
       log.offset = 0
+      log.size = 0
       log.isSkipping = false
     }
 
     while (log.offset < size) {
-      const text = await readFrom(path, log.offset)
-
-      if (text === null) {
+      if (budget <= 0) {
         return false
       }
 
-      const read = encoder.encode(text).length
-      if (read === 0) {
-        break
+      // Offsets count the file's own bytes; text is decoded from whole rows only, so no character is cut.
+      const wanted = Math.min(CHUNK_BYTES, size - log.offset)
+      const bytes = await readBytes(path, log.offset, wanted)
+      if (bytes === null || bytes.length < wanted) {
+        // Unreadable, or shorter than it was listed: the next pass sees its new size.
+        return false
       }
-      // The read stopped short of the end the listing saw: the log goes on past it.
-      const goesOn = log.offset + read < size
+      budget -= wanted
+      const goesOn = log.offset + wanted < size
 
       // Inside an over-long row: pass over the rest of it, up to its newline.
-      let from = 0
-      if (log.isSkipping) {
-        const stop = text.indexOf('\n')
-        if (stop < 0) {
-          // All of it is the over-long row: none of it needs reading again.
-          log.offset += read
-          if (!goesOn) {
-            break
-          }
-          continue
-        }
-        from = stop + 1
+      const stop = log.isSkipping ? bytes.indexOf(NEWLINE) : -1
+      const from = stop + 1
+      if (stop >= 0) {
         log.isSkipping = false
       }
 
-      const end = text.lastIndexOf('\n')
-      if (end < from) {
-        // No whole row after `from`. One that starts later in this read is read again from its start.
-        const head = encoder.encode(text.slice(0, from)).length
-        if (head > 0) {
-          log.offset += head
-          if (goesOn) {
-            continue
-          }
-          break
+      const end = bytes.lastIndexOf(NEWLINE)
+      if (end >= from) {
+        for (const line of decoder.decode(bytes.subarray(from, end)).split('\n')) {
+          takeLine(line, path, owner)
         }
-        // One still being written waits for the next pass; one that fills a whole read is longer
-        // than a read can take, and is passed over.
-        if (!goesOn) {
-          break
-        }
-        log.offset += read
+        log.offset += end + 1
+      } else if (from > 0) {
+        // Only the over-long row ended here: the row after it is read again from its start.
+        log.offset += from
+      } else if (log.isSkipping || goesOn) {
+        // A row that fills a whole read is longer than a read can take: none of it needs reading again.
+        log.offset += wanted
         log.isSkipping = true
-        continue
       }
 
-      for (const line of text.slice(from, end).split('\n')) {
-        // A subagent's log speaks for its session only through its responses; a folder is read once.
-        const wantsMeta = !path.includes('/subagents/') && (line.includes('"custom-title"') || !infos.get(owner)?.cwd)
-        const meta = wantsMeta ? parseLogMeta(line) : null
-        if (meta) {
-          const held = infos.get(owner) ?? {}
-          infos.set(owner, { title: meta.title ?? held.title, cwd: held.cwd ?? meta.cwd })
-        }
-
-        const parsed = parseLogLine(line)
-        const held = parsed && responses.get(parsed.id)
-        if (parsed && (!held || (owner === ownId && held.owner !== ownId))) {
-          responses.set(parsed.id, { request: parsed.request, owner })
-        }
+      if (!goesOn) {
+        // Only whole rows are taken; a row still being written waits until the log grows.
+        break
       }
-      // Only whole rows are taken; a row still being written waits for the next pass.
-      log.offset += encoder.encode(text.slice(0, end + 1)).length
     }
     log.size = size
 
@@ -214,10 +211,12 @@ export const makeScanner = (access: LogAccess, projectsDir: string, ownId: strin
   }
 
   /**
-   * Brings every log changed since `after` up to date. False when the logs
-   * could not all be read: then nobody's share can be told.
+   * Brings every log changed since `after` up to date, or as far as one pass's
+   * `passBytes` go: the next pass carries on from there. False when the logs
+   * are not all read: then nobody's share can be told yet.
    */
   const refresh = async (after: number): Promise<boolean> => {
+    budget = passBytes
     try {
       let isWhole = true
       for (const project of await access.list(projectsDir)) {
